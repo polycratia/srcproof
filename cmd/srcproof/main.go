@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/polycratia/srcproof/internal/agent"
 	"github.com/polycratia/srcproof/internal/drift"
 	"github.com/polycratia/srcproof/internal/gitrepo"
 	"github.com/polycratia/srcproof/internal/ident"
@@ -14,6 +15,7 @@ import (
 	"github.com/polycratia/srcproof/internal/pin"
 	"github.com/polycratia/srcproof/internal/quote"
 	"github.com/polycratia/srcproof/internal/record"
+	"github.com/polycratia/srcproof/internal/sshsig"
 )
 
 const usage = `srcproof - prose must pin the code it cites
@@ -23,6 +25,7 @@ Usage:
   srcproof pin <file.md> [--repo owner/name=PATH]... [--write] [--tabs N]
   srcproof drift <file.md> [--against REF] [--repo owner/name=PATH]...
   srcproof record <file.md> --url URL [--repo owner/name=PATH]...
+  srcproof sign <file.srcproof.jsonld> --key SHA256:...
 
 check reads the given Markdown files and reports every github.com blob, tree or
 commit link, and every raw.githubusercontent.com link, whose ref is not exactly
@@ -62,11 +65,20 @@ makes pass, and an article that quotes nothing and pins nothing is refused. The
 document carries no timestamp and its arrays are sorted, so the same inputs
 write the same bytes.
 
+sign signs a record with the key the agent SSH_AUTH_SOCK names holds under one
+SHA256 fingerprint and writes FILE.sig beside it, armored as BEGIN SSH
+SIGNATURE the way ssh-keygen -Y sign writes it. The key is always named: a
+fingerprint the agent does not hold and a key that is not ssh-ed25519 are
+refused, and no private key file is ever opened. What is signed is the sha512
+of the record under the namespace srcproof-article-v1, so the same record signs
+to the same bytes.
+
 --repo names a local clone of a repository and may be repeated. A pinned link
 into a named repository is looked up in that clone, with replace refs off.
 --tabs N records in the lock file that a tab expands to N columns, 1 to 16.
 --against names the ref drift compares with.
 --url names where the article is published.
+--key names the agent key a record is signed with, by its SHA256 fingerprint.
 
 Exit codes:
   0  every link names a commit, every quote is the code it pins, and every code
@@ -91,6 +103,8 @@ func main() {
 		os.Exit(runDrift(args[1:]))
 	case "record":
 		os.Exit(runRecord(args[1:]))
+	case "sign":
+		os.Exit(runSign(args[1:]))
 	case "help", "-h", "--help":
 		fmt.Fprint(os.Stdout, usage)
 	default:
@@ -493,6 +507,72 @@ func runRecord(args []string) int {
 	}
 	fmt.Fprintf(os.Stderr, "srcproof: wrote %s with %d quote(s) and %d citation(s)\n",
 		path, len(rec.Document.IsBasedOn), len(rec.Document.Citation))
+	return 0
+}
+
+// held signs through the agent: the public key blob names what the signature
+// is read under and the private half never leaves the agent.
+type held struct {
+	conn *agent.Conn
+	key  agent.Key
+}
+
+func (h held) PublicKey() []byte { return h.key.Blob }
+
+func (h held) Sign(data []byte) ([]byte, error) { return h.conn.Sign(h.key, data) }
+
+func runSign(args []string) int {
+	flags := flag.NewFlagSet("sign", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	flags.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	key := flags.String("key", "", "the agent key to sign with, by its SHA256 fingerprint")
+	paths, err := parseInterleaved(flags, args)
+	if err != nil {
+		return 2
+	}
+	if len(paths) != 1 {
+		fmt.Fprint(os.Stderr, "srcproof sign: name exactly one record\n\n"+usage)
+		return 2
+	}
+	// The key is named explicitly: with no fingerprint there is no telling
+	// which of the agent's identities a reader is being asked to trust.
+	if *key == "" {
+		fmt.Fprint(os.Stderr, "srcproof sign: name the key to sign with as --key SHA256:...\n\n"+usage)
+		return 2
+	}
+	if err := agent.CheckFingerprint(*key); err != nil {
+		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
+		return 2
+	}
+	path := paths[0]
+	message, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
+		return 2
+	}
+	conn, err := agent.Dial()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
+		return 2
+	}
+	defer conn.Close()
+	identity, err := conn.Find(*key)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
+		return 2
+	}
+	signature, err := sshsig.Sign(held{conn: conn, key: identity}, message)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
+		return 2
+	}
+	out := path + sshsig.Suffix
+	if err := os.WriteFile(out, []byte(signature.Armored), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
+		return 2
+	}
+	fmt.Fprintf(os.Stderr, "srcproof: signed %s with %s under %s; wrote %s\n",
+		path, identity.Fingerprint, sshsig.Namespace, out)
 	return 0
 }
 

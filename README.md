@@ -10,8 +10,8 @@ every `raw.githubusercontent.com` link, must name a ref that is exactly 40
 lowercase hex characters. A branch name, a tag, an abbreviated sha and an
 uppercase sha are each refused with their own message and a `file:line`.
 `pin` is how a branch link becomes a pinned one, `drift` is how a pinned
-article is read against newer code, and `record` is how a checked article
-publishes what it pins.
+article is read against newer code, `record` is how a checked article publishes
+what it pins, and `sign` signs that record with a key an `ssh-agent` holds.
 
 ## Usage
 
@@ -195,6 +195,41 @@ names no commit, a block that is not the code it pins, or a code span that
 names nothing leaves nothing written. An article that quotes nothing and pins
 nothing is refused too, because there is no claim to record.
 
+## Signing a record
+
+`sign` signs a record with a key a running `ssh-agent` holds, named by its
+SHA256 fingerprint:
+
+```
+ssh-add -l
+dist/srcproof sign docs/article.md.srcproof.jsonld --key SHA256:0123456789abcdefghijklmnopqrstuvwxyzABCDEFG
+```
+
+The armored signature is written as `FILE.srcproof.jsonld.sig` beside the
+record, in the form `ssh-keygen -Y sign` writes, so the tool it is meant for
+reads it back:
+
+```
+ssh-keygen -Y check-novalidate -n srcproof-article-v1 \
+  -s docs/article.md.srcproof.jsonld.sig < docs/article.md.srcproof.jsonld
+```
+
+The key stays in the agent: `srcproof` asks the socket `SSH_AUTH_SOCK` names
+for its identities and then asks it to sign, and no private key file is ever
+opened and no passphrase ever read. `--key` is required and takes nothing but a
+fingerprint — `SHA256:` and 43 base64 characters — so a comment or a file name
+is never taken for the name of a key. A fingerprint the agent does not hold is
+refused with the fingerprints it does hold, and a key that is not
+`ssh-ed25519` is refused with the type it is.
+
+What the key signs is the preamble of OpenSSH's `PROTOCOL.sshsig` — the
+`SSHSIG` magic, the namespace, an empty reserved field and the sha512 of the
+record — never the record bytes themselves. The namespace is fixed to
+`srcproof-article-v1`, so a signature made here is worth nothing elsewhere and
+one made elsewhere is worth nothing here. ed25519 is deterministic and nothing
+in the blob carries a timestamp or a nonce, so signing the same record twice
+writes the same bytes.
+
 ## The lock file
 
 `srcproof.lock` is format v1: the header, a `normalize` line, then sorted
@@ -234,6 +269,10 @@ not a failure: the proposal is written and the exit code stays 0.
 `record` uses the codes of the checks it makes first, and exits 2 when the
 article has no claim to record or no `--url` was given.
 
+`sign` exits 2 when no `--key` was given, when what was given is not a SHA256
+fingerprint, when no agent is reachable, and when the agent holds no such key
+or holds it under another key type.
+
 ## Development
 
 ```
@@ -245,7 +284,11 @@ skip when git is unavailable. The tests for `internal/pin`, `internal/quote`,
 `internal/ident`, `internal/drift` and `internal/record` resolve refs and read
 trees and blobs through stand-ins and need no git; the drift stand-in counts the
 blobs it was asked for, so the search bound is covered too, and the record test
-builds the document twice and from reordered claims and compares the bytes.
+builds the document twice and from reordered claims and compares the bytes. The
+tests for `internal/agent` run an agent of their own on a unix socket in the
+test directory, holding one generated ed25519 key and one key of another type,
+and read the armored signature back with `ssh-keygen -Y check-novalidate` when
+`ssh-keygen` is on `PATH`.
 
 ---
 
