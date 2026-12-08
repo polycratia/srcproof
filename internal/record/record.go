@@ -46,6 +46,7 @@ const (
 var (
 	ErrNoURL    = errors.New("a record names the URL the article is published at")
 	ErrNoClaims = errors.New("the article neither quotes code nor pins a link; there is no claim to record")
+	ErrNotArticle = errors.New("not a " + typeArticle + " record of this format")
 )
 
 // Path is where the record of an article is written.
@@ -156,6 +157,25 @@ func Build(req Request) (Record, error) {
 		return Record{}, err
 	}
 	return Record{Document: doc, Text: text}, nil
+}
+
+// Parse reads a record document. A field this format does not write makes the
+// document unreadable rather than half-read, because a record is only worth
+// anything when it can be built again exactly as it stands.
+func Parse(text string) (Document, error) {
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.DisallowUnknownFields()
+	var doc Document
+	if err := decoder.Decode(&doc); err != nil {
+		return Document{}, err
+	}
+	if doc.Context != Context || doc.Type != typeArticle {
+		return Document{}, ErrNotArticle
+	}
+	if strings.TrimSpace(doc.URL) == "" {
+		return Document{}, ErrNoURL
+	}
+	return doc, nil
 }
 
 // claim carries the record a source was built from, so the array is sorted by

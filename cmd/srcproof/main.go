@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/polycratia/srcproof/internal/agent"
+	"github.com/polycratia/srcproof/internal/allowed"
 	"github.com/polycratia/srcproof/internal/drift"
 	"github.com/polycratia/srcproof/internal/gitrepo"
 	"github.com/polycratia/srcproof/internal/ident"
@@ -26,6 +27,7 @@ Usage:
   srcproof drift <file.md> [--against REF] [--repo owner/name=PATH]...
   srcproof record <file.md> --url URL [--repo owner/name=PATH]...
   srcproof sign <file.srcproof.jsonld> --key SHA256:...
+  srcproof verify <file.srcproof.jsonld> --signers FILE --principal NAME [--recheck]
 
 check reads the given Markdown files and reports every github.com blob, tree or
 commit link, and every raw.githubusercontent.com link, whose ref is not exactly
@@ -73,12 +75,27 @@ refused, and no private key file is ever opened. What is signed is the sha512
 of the record under the namespace srcproof-article-v1, so the same record signs
 to the same bytes.
 
+verify checks the signature beside a record in this process with
+crypto/ed25519 and never touches the network. The key has to be ssh-ed25519,
+the hash sha256 or sha512 and the namespace srcproof-article-v1: a signature
+made under the git or the file namespace is refused by name, so a commit
+signature cannot be replayed as an article signature. The key is then looked up
+in an allowed_signers file by exact principal, honouring namespaces=; a line
+that carries cert-authority, valid-after, valid-before or a wildcard principal
+is reported and never trusted. --recheck runs the checks check makes against
+the named clones, builds the record again and requires it to be the bytes that
+were signed.
+
 --repo names a local clone of a repository and may be repeated. A pinned link
 into a named repository is looked up in that clone, with replace refs off.
 --tabs N records in the lock file that a tab expands to N columns, 1 to 16.
 --against names the ref drift compares with.
 --url names where the article is published.
 --key names the agent key a record is signed with, by its SHA256 fingerprint.
+--signers names the allowed_signers file a principal is looked up in.
+--principal names the signer a signature has to be trusted for.
+--recheck builds the record again from local clones and requires the signed
+     bytes.
 
 Exit codes:
   0  every link names a commit, every quote is the code it pins, and every code
@@ -105,6 +122,8 @@ func main() {
 		os.Exit(runRecord(args[1:]))
 	case "sign":
 		os.Exit(runSign(args[1:]))
+	case "verify":
+		os.Exit(runVerify(args[1:]))
 	case "help", "-h", "--help":
 		fmt.Fprint(os.Stdout, usage)
 	default:
@@ -573,6 +592,128 @@ func runSign(args []string) int {
 	}
 	fmt.Fprintf(os.Stderr, "srcproof: signed %s with %s under %s; wrote %s\n",
 		path, identity.Fingerprint, sshsig.Namespace, out)
+	return 0
+}
+
+func runVerify(args []string) int {
+	named := newClones()
+	flags := flag.NewFlagSet("verify", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	flags.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	flags.Var(named, "repo", "local clone of a repository, as owner/name=PATH; repeatable")
+	signers := flags.String("signers", "", "the allowed_signers file the principal is looked up in")
+	principal := flags.String("principal", "", "the principal the signature has to be trusted for")
+	recheck := flags.Bool("recheck", false, "build the record again from local clones and require the signed bytes")
+	paths, err := parseInterleaved(flags, args)
+	if err != nil {
+		return 2
+	}
+	if len(paths) != 1 {
+		fmt.Fprint(os.Stderr, "srcproof verify: name exactly one record\n\n"+usage)
+		return 2
+	}
+	// Both the file and the principal are named: a signature is trusted for
+	// someone, and a reader who does not say for whom is not asking anything.
+	if *signers == "" || *principal == "" {
+		fmt.Fprint(os.Stderr, "srcproof verify: name the allowed_signers file as --signers FILE and the signer as --principal NAME\n\n"+usage)
+		return 2
+	}
+	path := paths[0]
+	message, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
+		return 2
+	}
+	armored, err := os.ReadFile(path + sshsig.Suffix)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
+		return 2
+	}
+	trusted, err := allowed.Load(*signers)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
+		return 2
+	}
+	for _, warning := range trusted.Warnings {
+		fmt.Fprintln(os.Stdout, warning.String())
+	}
+	parsed, err := sshsig.Parse(string(armored))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
+		return 1
+	}
+	if err := parsed.Verify(message); err != nil {
+		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
+		return 1
+	}
+	entry, err := trusted.Match(*principal, sshsig.Namespace, parsed.PublicKey)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(os.Stderr, "srcproof: %s is signed under %s with %s, trusted for %q by line %d of %s\n",
+		path, sshsig.Namespace, parsed.Fingerprint, *principal, entry.Line, *signers)
+	if !*recheck {
+		return 0
+	}
+	return recheckRecord(path, message, named)
+}
+
+// recheckRecord builds the record of the article again and requires it to be
+// the bytes the signature was made over: a signature says who wrote a record,
+// and the rebuild says the record is still what the article and the code it
+// pins make.
+func recheckRecord(path string, signed []byte, named *clones) int {
+	article := strings.TrimSuffix(path, record.Suffix)
+	if article == path {
+		fmt.Fprintf(os.Stderr, "srcproof: %s does not end in %s, so the article it records cannot be named\n", path, record.Suffix)
+		return 2
+	}
+	// The URL is read out of the signed record rather than asked for again:
+	// a different URL would build different bytes and say nothing about drift.
+	doc, err := record.Parse(string(signed))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "srcproof: %s: %v\n", path, err)
+		return 2
+	}
+	clones, err := named.open()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
+		return 2
+	}
+	defer func() {
+		for _, clone := range clones {
+			clone.Close()
+		}
+	}()
+	decided, err := checkArticle(article, clones)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
+		return 2
+	}
+	if decided.Undecided > 0 {
+		fmt.Fprintf(os.Stderr, "srcproof: %d claim(s) of %s could not be decided; the record was not rebuilt\n", decided.Undecided, article)
+		return 2
+	}
+	if failed := decided.failed(); failed > 0 {
+		fmt.Fprintf(os.Stderr, "srcproof: %d claim(s) of %s do not hold, so the signed record is not what it says now\n", failed, article)
+		return 1
+	}
+	rebuilt, err := record.Build(record.Request{
+		Article: article,
+		Source:  decided.Source,
+		URL:     doc.URL,
+		Quotes:  decided.Quotes,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
+		return 2
+	}
+	if rebuilt.Text != string(signed) {
+		fmt.Fprintf(os.Stderr, "srcproof: the record built from %s is not the bytes that were signed; the signature covers %s as it was, not as it is now\n", article, path)
+		return 1
+	}
+	fmt.Fprintf(os.Stderr, "srcproof: the record built from %s again is the bytes that were signed\n", article)
 	return 0
 }
 

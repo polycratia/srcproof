@@ -11,7 +11,8 @@ lowercase hex characters. A branch name, a tag, an abbreviated sha and an
 uppercase sha are each refused with their own message and a `file:line`.
 `pin` is how a branch link becomes a pinned one, `drift` is how a pinned
 article is read against newer code, `record` is how a checked article publishes
-what it pins, and `sign` signs that record with a key an `ssh-agent` holds.
+what it pins, `sign` signs that record with a key an `ssh-agent` holds, and
+`verify` decides that signature offline against an `allowed_signers` file.
 
 ## Usage
 
@@ -230,6 +231,48 @@ one made elsewhere is worth nothing here. ed25519 is deterministic and nothing
 in the blob carries a timestamp or a nonce, so signing the same record twice
 writes the same bytes.
 
+## Verifying a record
+
+`verify` reads the signature beside a record and decides it offline:
+
+```
+dist/srcproof verify docs/article.md.srcproof.jsonld \
+  --signers ~/.ssh/allowed_signers --principal hey@polycratia.com
+```
+
+The signature is checked in this process with `crypto/ed25519`: nothing is
+fetched, no key is looked up anywhere but in the file `--signers` names, and no
+agent is needed. The key has to be `ssh-ed25519` — an RSA or an ECDSA key is
+refused with the type it is — the hash has to be `sha256` or `sha512`, and the
+namespace has to be `srcproof-article-v1`. A signature made under `git` or
+under `file` is refused by name, so a commit signature cannot be replayed as an
+article signature.
+
+`--principal` is matched exactly against the principals of each
+`allowed_signers` line, and `namespaces="..."` on a line is honoured: a line
+that allows only `git` does not trust an article signature. A line that says
+more than can be honoured is never half-trusted — `cert-authority`,
+`valid-after`, `valid-before`, an option this tool does not know and a wildcard
+principal each turn the line into a warning with its `file:line` and nothing
+else. The principal named with a key is told apart from the principal named
+with another key, and the fingerprints it is named with are printed.
+
+`--recheck` asks the next question: are the signed bytes still the record the
+article makes?
+
+```
+dist/srcproof verify docs/article.md.srcproof.jsonld \
+  --signers ~/.ssh/allowed_signers --principal hey@polycratia.com \
+  --recheck --repo polycratia/srcproof=.
+```
+
+It runs the checks `check` makes against the named clones, builds the record of
+the article again with the `url` the signed record carries, and requires it to
+equal the signed bytes. Because the record carries no timestamp and its arrays
+are sorted, the rebuild is the same bytes whenever the article and the code it
+pins are the same; anything else and the signature covers a record that is no
+longer true.
+
 ## The lock file
 
 `srcproof.lock` is format v1: the header, a `normalize` line, then sorted
@@ -273,6 +316,13 @@ article has no claim to record or no `--url` was given.
 fingerprint, when no agent is reachable, and when the agent holds no such key
 or holds it under another key type.
 
+`verify` exits 1 when the armor or the blob is not a signature, when the
+signature does not verify over the record, when it was made under another
+namespace or with another key type, when no `allowed_signers` line trusts the
+principal with that key, and when `--recheck` builds other bytes. It exits 2
+when the record or the signature cannot be read, when `--signers` or
+`--principal` is missing, and when a recheck could not be decided.
+
 ## Development
 
 ```
@@ -288,7 +338,11 @@ builds the document twice and from reordered claims and compares the bytes. The
 tests for `internal/agent` run an agent of their own on a unix socket in the
 test directory, holding one generated ed25519 key and one key of another type,
 and read the armored signature back with `ssh-keygen -Y check-novalidate` when
-`ssh-keygen` is on `PATH`.
+`ssh-keygen` is on `PATH`. The tests for `internal/sshsig` build signature
+blobs by hand, so a namespace and a hash the package refuses can still be
+presented to it, and check both directions of the interop — a signature
+`ssh-keygen -Y sign` made verifies here, and `ssh-keygen -Y verify` accepts one
+made here — skipping when `ssh-keygen` is not installed.
 
 ---
 
