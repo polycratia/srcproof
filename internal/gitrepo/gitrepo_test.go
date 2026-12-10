@@ -88,6 +88,47 @@ func TestBlobRefusesASubmodule(t *testing.T) {
 	}
 }
 
+func TestBlobNamesTheSymlinkAbovePath(t *testing.T) {
+	dir := newRepo(t)
+	commit(t, dir, "first", map[string]string{"internal/links/links.go": "package links\n"})
+	if err := os.Symlink("internal", filepath.Join(dir, "lib")); err != nil {
+		t.Skipf("symlinks are unavailable here: %v", err)
+	}
+	head := commit(t, dir, "add a symlink to a directory", nil)
+
+	_, err := open(t, dir).Blob(head, "lib/links/links.go")
+	if !errors.Is(err, ErrNotQuotable) {
+		t.Fatalf("Blob below a symlink: %v, want ErrNotQuotable", err)
+	}
+	var refusal *NotQuotableError
+	if !errors.As(err, &refusal) {
+		t.Fatalf("error %v is not a *NotQuotableError", err)
+	}
+	if refusal.Path != "lib" || refusal.Kind != "symlink" || refusal.Commit != head {
+		t.Errorf("refusal %+v, want the prefix lib as a symlink", refusal)
+	}
+}
+
+func TestBlobNamesTheSubmoduleAbovePath(t *testing.T) {
+	dir := newRepo(t)
+	head := commit(t, dir, "first", map[string]string{"go.mod": "module example.com/one\n"})
+	git(t, dir, "update-index", "--add", "--cacheinfo", "160000,"+head+",vendor/dep")
+	tree := git(t, dir, "write-tree")
+	gitlink := gitInput(t, dir, "add a gitlink\n", "commit-tree", tree, "-p", head)
+
+	_, err := open(t, dir).Blob(gitlink, "vendor/dep/internal/links/links.go")
+	if !errors.Is(err, ErrNotQuotable) {
+		t.Fatalf("Blob below a submodule: %v, want ErrNotQuotable", err)
+	}
+	var refusal *NotQuotableError
+	if !errors.As(err, &refusal) {
+		t.Fatalf("error %v is not a *NotQuotableError", err)
+	}
+	if refusal.Path != "vendor/dep" || refusal.Kind != "submodule" {
+		t.Errorf("refusal %+v, want the prefix vendor/dep as a submodule", refusal)
+	}
+}
+
 func TestFilesListsTheFilesOfACommit(t *testing.T) {
 	dir := newRepo(t)
 	head := commit(t, dir, "first", map[string]string{
@@ -198,6 +239,9 @@ func TestBlobRefusesWhatIsNotAFile(t *testing.T) {
 
 	if _, err := repo.Blob(head, "internal/links/missing.go"); !errors.Is(err, ErrMissingPath) {
 		t.Errorf("Blob on a missing path: %v, want ErrMissingPath", err)
+	}
+	if _, err := repo.Blob(head, "internal/missing/links.go"); !errors.Is(err, ErrMissingPath) {
+		t.Errorf("Blob below a directory that is not there: %v, want ErrMissingPath", err)
 	}
 	if _, err := repo.Blob(head, "internal/links"); !errors.Is(err, ErrNotQuotable) {
 		t.Errorf("Blob on a directory: %v, want ErrNotQuotable", err)

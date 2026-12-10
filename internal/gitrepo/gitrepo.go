@@ -433,6 +433,39 @@ func (r *Repo) blobEntry(commit, clean string) (treeEntry, error) {
 }
 
 func (r *Repo) entry(commit, path string) (treeEntry, bool, error) {
+	entry, found, err := r.lookup(commit, path)
+	if found || err != nil {
+		return entry, found, err
+	}
+	return treeEntry{}, false, r.refusedAbove(commit, path)
+}
+
+// refusedAbove walks the parent prefixes of a path the commit does not hold
+// and names the prefix that refused it: git walks into neither a symlink nor a
+// submodule, so a path below one is absent because of the prefix and not
+// because of itself. A path that is simply gone leaves nothing to name.
+func (r *Repo) refusedAbove(commit, path string) error {
+	segments := strings.Split(path, "/")
+	for i := 1; i < len(segments); i++ {
+		prefix := strings.Join(segments[:i], "/")
+		above, found, err := r.lookup(commit, prefix)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		switch above.mode {
+		case modeSymlink:
+			return &NotQuotableError{Commit: commit, Path: prefix, Mode: above.mode, Kind: "symlink"}
+		case modeSubmodule:
+			return &NotQuotableError{Commit: commit, Path: prefix, Mode: above.mode, Kind: "submodule"}
+		}
+	}
+	return nil
+}
+
+func (r *Repo) lookup(commit, path string) (treeEntry, bool, error) {
 	out, err := r.run("ls-tree", "--full-tree", "-z", commit, "--", path)
 	if err != nil {
 		return treeEntry{}, false, err
