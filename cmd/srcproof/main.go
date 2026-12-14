@@ -11,6 +11,7 @@ import (
 	"github.com/polycratia/srcproof/internal/drift"
 	"github.com/polycratia/srcproof/internal/gitrepo"
 	"github.com/polycratia/srcproof/internal/ident"
+	"github.com/polycratia/srcproof/internal/keys"
 	"github.com/polycratia/srcproof/internal/links"
 	"github.com/polycratia/srcproof/internal/lock"
 	"github.com/polycratia/srcproof/internal/pin"
@@ -28,6 +29,7 @@ Usage:
   srcproof record <file.md> --url URL [--repo owner/name=PATH]...
   srcproof sign <file.srcproof.jsonld> --key SHA256:...
   srcproof verify <file.srcproof.jsonld> --signers FILE --principal NAME [--recheck]
+  srcproof keys fetch USER -o FILE
 
 check reads the given Markdown files and reports every github.com blob, tree or
 commit link, and every raw.githubusercontent.com link, whose ref is not exactly
@@ -86,8 +88,19 @@ is reported and never trusted. --recheck runs the checks check makes against
 the named clones, builds the record again and requires it to be the bytes that
 were signed.
 
+keys fetch reads the signing keys GitHub publishes for one account and writes
+them to FILE as allowed_signers lines, one per key, as
+USER namespaces="srcproof-article-v1" ssh-ed25519 KEY, sorted and
+deduplicated. They are read from /users/USER/ssh_signing_keys with
+per_page=100 and every rel="next" page that stays on the same host is
+followed; github.com/USER.keys is never read, because it lists what
+authenticates an ssh session and says nothing about what an account signs
+with. Only ssh-ed25519 keys become lines. An answer that is not 200, an
+exhausted rate limit included, is an error that names the status, and FILE is
+left as it was: the lines go through a temporary file beside it and a rename.
+
 --repo names a local clone of a repository and may be repeated. A pinned link
-into a named repository is looked up in that clone, with replace refs off.
+     into a named repository is looked up in that clone, with replace refs off.
 --tabs N records in the lock file that a tab expands to N columns, 1 to 16.
 --against names the ref drift compares with.
 --url names where the article is published.
@@ -96,6 +109,7 @@ into a named repository is looked up in that clone, with replace refs off.
 --principal names the signer a signature has to be trusted for.
 --recheck builds the record again from local clones and requires the signed
      bytes.
+-o names the allowed_signers file keys fetch writes.
 
 Exit codes:
   0  every link names a commit, every quote is the code it pins, and every code
@@ -124,6 +138,8 @@ func main() {
 		os.Exit(runSign(args[1:]))
 	case "verify":
 		os.Exit(runVerify(args[1:]))
+	case "keys":
+		os.Exit(runKeys(args[1:]))
 	case "help", "-h", "--help":
 		fmt.Fprint(os.Stdout, usage)
 	default:
@@ -714,6 +730,49 @@ func recheckRecord(path string, signed []byte, named *clones) int {
 		return 1
 	}
 	fmt.Fprintf(os.Stderr, "srcproof: the record built from %s again is the bytes that were signed\n", article)
+	return 0
+}
+
+func runKeys(args []string) int {
+	if len(args) == 0 || args[0] != "fetch" {
+		fmt.Fprint(os.Stderr, "srcproof keys: the only command is fetch\n\n"+usage)
+		return 2
+	}
+	flags := flag.NewFlagSet("keys fetch", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	flags.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	out := flags.String("o", "", "the allowed_signers file the lines are written to")
+	operands, err := parseInterleaved(flags, args[1:])
+	if err != nil {
+		return 2
+	}
+	if len(operands) != 1 {
+		fmt.Fprint(os.Stderr, "srcproof keys fetch: name exactly one GitHub login\n\n"+usage)
+		return 2
+	}
+	if *out == "" {
+		fmt.Fprint(os.Stderr, "srcproof keys fetch: name the file to write as -o FILE\n\n"+usage)
+		return 2
+	}
+	user := operands[0]
+	result, err := keys.Fetch(keys.Request{User: user})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
+		return 2
+	}
+	// An account with no ed25519 signing key cannot be trusted with an article
+	// signature, and an empty file would say it was.
+	if len(result.Lines) == 0 {
+		fmt.Fprintf(os.Stderr, "srcproof: %s publishes no %s signing key, and the %d key(s) of another type say nothing about what it signs; %s was not written\n",
+			user, sshsig.KeyType, result.Skipped, *out)
+		return 1
+	}
+	if err := keys.Write(*out, result.Lines); err != nil {
+		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
+		return 2
+	}
+	fmt.Fprintf(os.Stderr, "srcproof: wrote %d line(s) to %s from the %d signing key(s) %s publishes, skipping %d of another type\n",
+		len(result.Lines), *out, result.Listed, user, result.Skipped)
 	return 0
 }
 

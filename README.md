@@ -11,8 +11,10 @@ lowercase hex characters. A branch name, a tag, an abbreviated sha and an
 uppercase sha are each refused with their own message and a `file:line`.
 `pin` is how a branch link becomes a pinned one, `drift` is how a pinned
 article is read against newer code, `record` is how a checked article publishes
-what it pins, `sign` signs that record with a key an `ssh-agent` holds, and
-`verify` decides that signature offline against an `allowed_signers` file.
+what it pins, `sign` signs that record with a key an `ssh-agent` holds,
+`verify` decides that signature offline against an `allowed_signers` file, and
+`keys fetch` builds that file from the signing keys a GitHub account
+publishes.
 
 ## Usage
 
@@ -273,6 +275,34 @@ are sorted, the rebuild is the same bytes whenever the article and the code it
 pins are the same; anything else and the signature covers a record that is no
 longer true.
 
+## Fetching the keys an account signs with
+
+`verify` needs an `allowed_signers` file. `keys fetch` writes one from the keys
+a GitHub account publishes for signing:
+
+```
+dist/srcproof keys fetch octocat -o ~/.ssh/allowed_signers
+```
+
+Every key becomes one line, `USER namespaces="srcproof-article-v1`
+`ssh-ed25519 KEY`, sorted and deduplicated, so the file trusts the account for
+article signatures and for nothing else. The keys are read from
+`https://api.github.com/users/USER/ssh_signing_keys` with `per_page=100`, and
+every `rel="next"` page is followed as long as it stays on the host the fetch
+started on.
+
+The signing keys are the only ones read. `github.com/USER.keys` is never asked
+for: it lists the keys that authenticate an ssh session, and an authentication
+key says nothing about what an account signs with. A key of another type is
+counted and skipped, so only `ssh-ed25519` reaches the file, and the login is
+checked before any URL is built — 1 to 39 letters, digits and inner hyphens and
+nothing else.
+
+An answer that is not 200 is an error that names the status, with an exhausted
+rate limit named as that, and `FILE` is left exactly as it was. What is written
+goes to a temporary file in the same directory and is renamed over the target,
+so the file is either replaced whole or untouched, never half-written.
+
 ## The lock file
 
 `srcproof.lock` is format v1: the header, a `normalize` line, then sorted
@@ -323,6 +353,11 @@ principal with that key, and when `--recheck` builds other bytes. It exits 2
 when the record or the signature cannot be read, when `--signers` or
 `--principal` is missing, and when a recheck could not be decided.
 
+`keys fetch` exits 1 when the account publishes no `ssh-ed25519` signing key,
+and 2 when no `-o` was given, when what was named is not a GitHub login, when
+the API answered anything but 200, and when the file could not be written. In
+every one of those the file it was told to write is left as it was.
+
 ## Development
 
 ```
@@ -342,7 +377,11 @@ and read the armored signature back with `ssh-keygen -Y check-novalidate` when
 blobs by hand, so a namespace and a hash the package refuses can still be
 presented to it, and check both directions of the interop — a signature
 `ssh-keygen -Y sign` made verifies here, and `ssh-keygen -Y verify` accepts one
-made here — skipping when `ssh-keygen` is not installed.
+made here — skipping when `ssh-keygen` is not installed. The tests for
+`internal/keys` answer from an `httptest` server instead of the network: two
+pages that the pagination has to follow, one of them carrying an RSA key that
+has to be skipped, and a 403 with the rate limit at zero that has to leave an
+existing file as it was.
 
 ---
 
