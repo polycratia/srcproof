@@ -35,6 +35,10 @@ var Hashes = []string{"sha256", "sha512"}
 // here.
 const Namespace = "srcproof-article-v1"
 
+// GitNamespace is the namespace git signs commits and tags under. Nothing is
+// ever signed under it here; a commit signature is only ever read under it.
+const GitNamespace = "git"
+
 // Suffix is added to the record path for the file a signature is written to.
 const Suffix = ".sig"
 
@@ -102,6 +106,13 @@ func Signed(message []byte) []byte { return SignedWith(message, HashAlgorithm) }
 // The namespace is the constant and not whatever a signature claimed, so
 // bytes signed under another namespace cannot verify here even by accident.
 func SignedWith(message []byte, hash string) []byte {
+	return SignedUnder(Namespace, message, hash)
+}
+
+// SignedUnder is the preamble of one namespace. A reader names the namespace
+// it is deciding under — a record under srcproof-article-v1, a commit under
+// git — and never takes the one a signature claims for itself.
+func SignedUnder(namespace string, message []byte, hash string) []byte {
 	var digest []byte
 	switch hash {
 	case "sha256":
@@ -115,7 +126,7 @@ func SignedWith(message []byte, hash string) []byte {
 	}
 	var out writer
 	out.raw([]byte(Magic))
-	out.text([]byte(Namespace))
+	out.text([]byte(namespace))
 	out.text(nil)
 	out.text([]byte(hash))
 	out.text(digest)
@@ -204,8 +215,15 @@ func ParseBlob(blob []byte) (Parsed, error) {
 // is fetched from anywhere. The namespace is refused by name before anything
 // is hashed, so a commit signature cannot be replayed as an article
 // signature. Whether the key it names is trusted is a separate question.
-func (p Parsed) Verify(message []byte) error {
-	if p.Namespace != Namespace {
+func (p Parsed) Verify(message []byte) error { return p.VerifyUnder(Namespace, message) }
+
+// VerifyUnder checks one signature under the namespace the reader names, which
+// is how a commit signature is decided under git while a record is decided
+// under srcproof-article-v1. The namespace is compared before anything is
+// hashed, and the digest is taken under the namespace asked for and not under
+// the one the signature carries.
+func (p Parsed) VerifyUnder(namespace string, message []byte) error {
+	if p.Namespace != namespace {
 		return fmt.Errorf("%w: it was made under %q, %s", ErrNamespace, p.Namespace, descriptionOf(p.Namespace))
 	}
 	if !knownHash(p.Hash) {
@@ -219,7 +237,7 @@ func (p Parsed) Verify(message []byte) error {
 	if err != nil {
 		return err
 	}
-	if !ed25519.Verify(public, SignedWith(message, p.Hash), signature) {
+	if !ed25519.Verify(public, SignedUnder(namespace, message, p.Hash), signature) {
 		return ErrSignature
 	}
 	return nil
@@ -229,10 +247,12 @@ func (p Parsed) Verify(message []byte) error {
 // mistake, so a commit signature is refused as what it is.
 func descriptionOf(namespace string) string {
 	switch namespace {
-	case "git":
+	case GitNamespace:
 		return "the namespace git signs commits and tags under"
 	case "file":
 		return "the namespace ssh-keygen -Y sign uses for files"
+	case Namespace:
+		return "the namespace a record is signed under"
 	}
 	return "which is not the namespace a record is signed under"
 }
