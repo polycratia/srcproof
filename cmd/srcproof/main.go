@@ -8,6 +8,7 @@ import (
 
 	"github.com/polycratia/srcproof/internal/agent"
 	"github.com/polycratia/srcproof/internal/allowed"
+	"github.com/polycratia/srcproof/internal/commitsig"
 	"github.com/polycratia/srcproof/internal/drift"
 	"github.com/polycratia/srcproof/internal/gitrepo"
 	"github.com/polycratia/srcproof/internal/ident"
@@ -28,7 +29,7 @@ Usage:
   srcproof drift <file.md> [--against REF] [--repo owner/name=PATH]...
   srcproof record <file.md> --url URL [--repo owner/name=PATH]...
   srcproof sign <file.srcproof.jsonld> --key SHA256:...
-  srcproof verify <file.srcproof.jsonld> --signers FILE --principal NAME [--recheck]
+  srcproof verify <file.srcproof.jsonld> --signers FILE --principal NAME [--recheck] [--require-signed-commits]
   srcproof keys fetch USER -o FILE
 
 check reads the given Markdown files and reports every github.com blob, tree or
@@ -86,7 +87,12 @@ in an allowed_signers file by exact principal, honouring namespaces=; a line
 that carries cert-authority, valid-after, valid-before or a wildcard principal
 is reported and never trusted. --recheck runs the checks check makes against
 the named clones, builds the record again and requires it to be the bytes that
-were signed.
+were signed. --require-signed-commits reads every commit the record pins out of
+a named clone, takes the gpgsig header off, rebuilds the bytes git signed and
+requires the signature under the namespace git to be made by the key that
+signed the record; an unsigned commit, a PGP signature and a signature by
+another key are each an error naming the commit. Without the flag the pinned
+commits are not inspected.
 
 keys fetch reads the signing keys GitHub publishes for one account and writes
 them to FILE as allowed_signers lines, one per key, as
@@ -109,6 +115,8 @@ left as it was: the lines go through a temporary file beside it and a rename.
 --principal names the signer a signature has to be trusted for.
 --recheck builds the record again from local clones and requires the signed
      bytes.
+--require-signed-commits requires every commit the record pins to carry an SSH
+     signature by the key that signed the record.
 -o names the allowed_signers file keys fetch writes.
 
 Exit codes:
@@ -620,6 +628,7 @@ func runVerify(args []string) int {
 	signers := flags.String("signers", "", "the allowed_signers file the principal is looked up in")
 	principal := flags.String("principal", "", "the principal the signature has to be trusted for")
 	recheck := flags.Bool("recheck", false, "build the record again from local clones and require the signed bytes")
+	requireSigned := flags.Bool("require-signed-commits", false, "require every pinned commit to be signed by the key that signed the record")
 	paths, err := parseInterleaved(flags, args)
 	if err != nil {
 		return 2
@@ -669,25 +678,13 @@ func runVerify(args []string) int {
 	}
 	fmt.Fprintf(os.Stderr, "srcproof: %s is signed under %s with %s, trusted for %q by line %d of %s\n",
 		path, sshsig.Namespace, parsed.Fingerprint, *principal, entry.Line, *signers)
-	if !*recheck {
+	if !*recheck && !*requireSigned {
 		return 0
 	}
-	return recheckRecord(path, message, named)
-}
-
-// recheckRecord builds the record of the article again and requires it to be
-// the bytes the signature was made over: a signature says who wrote a record,
-// and the rebuild says the record is still what the article and the code it
-// pins make.
-func recheckRecord(path string, signed []byte, named *clones) int {
-	article := strings.TrimSuffix(path, record.Suffix)
-	if article == path {
-		fmt.Fprintf(os.Stderr, "srcproof: %s does not end in %s, so the article it records cannot be named\n", path, record.Suffix)
-		return 2
-	}
-	// The URL is read out of the signed record rather than asked for again:
-	// a different URL would build different bytes and say nothing about drift.
-	doc, err := record.Parse(string(signed))
+	// Both further questions are asked about the record that was just
+	// verified, so the document is read out of the signed bytes: a URL or a
+	// commit asked for again would say nothing about what was signed.
+	doc, err := record.Parse(string(message))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "srcproof: %s: %v\n", path, err)
 		return 2
@@ -702,6 +699,102 @@ func recheckRecord(path string, signed []byte, named *clones) int {
 			clone.Close()
 		}
 	}()
+	if *requireSigned {
+		if code := requireSignedCommits(doc, parsed.Fingerprint, clones); code != 0 {
+			return code
+		}
+	}
+	if *recheck {
+		return recheckRecord(path, message, doc.URL, clones)
+	}
+	return 0
+}
+
+// pinnedCommit is one commit a record names, with the repository it is read
+// out of.
+type pinnedCommit struct {
+	Repo string
+	SHA  string
+}
+
+// pinnedCommits reads every commit the signed record names, both the ones its
+// quotes are based on and the ones it only cites, once each and in the order
+// the record carries them.
+func pinnedCommits(doc record.Document) []pinnedCommit {
+	seen := make(map[pinnedCommit]bool)
+	var out []pinnedCommit
+	add := func(repo, sha string) {
+		one := pinnedCommit{Repo: repo, SHA: sha}
+		if repo == "" || sha == "" || seen[one] {
+			return
+		}
+		seen[one] = true
+		out = append(out, one)
+	}
+	for _, source := range doc.IsBasedOn {
+		add(strings.TrimPrefix(source.CodeRepository, "https://github.com/"), source.Version)
+	}
+	for _, cited := range doc.Citation {
+		for _, link := range links.Extract("citation", cited.URL+"\n") {
+			if link.Pinned() {
+				add(link.Owner+"/"+link.Name, link.Ref)
+			}
+		}
+	}
+	return out
+}
+
+// requireSignedCommits decides every commit the record pins against the key
+// that signed the record: the commit object is read out of a named clone, the
+// gpgsig header is taken off and the signature under the namespace git has to
+// be made by that key. An unsigned commit, a PGP signature and a signature by
+// another key are refusals naming the commit, never a pass; a commit no clone
+// holds is undecided.
+func requireSignedCommits(doc record.Document, fingerprint string, clones map[string]*gitrepo.Repo) int {
+	signed, refused, undecided := 0, 0, 0
+	for _, commit := range pinnedCommits(doc) {
+		clone, named := clones[strings.ToLower(commit.Repo)]
+		if !named {
+			fmt.Fprintf(os.Stderr, "srcproof: cannot decide commit %s: no clone of %s was named with --repo\n", commit.SHA, commit.Repo)
+			undecided++
+			continue
+		}
+		object, err := clone.CommitObject(commit.SHA)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "srcproof: cannot decide: %v\n", err)
+			undecided++
+			continue
+		}
+		if err := commitsig.Check(commit.SHA, object, fingerprint); err != nil {
+			fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
+			refused++
+			continue
+		}
+		signed++
+	}
+	if undecided > 0 {
+		fmt.Fprintf(os.Stderr, "srcproof: %d pinned commit(s) could not be decided\n", undecided)
+		return 2
+	}
+	if refused > 0 {
+		fmt.Fprintf(os.Stderr, "srcproof: %d pinned commit(s) are not signed with %s\n", refused, fingerprint)
+		return 1
+	}
+	fmt.Fprintf(os.Stderr, "srcproof: %d pinned commit(s) are signed under %s with %s\n",
+		signed, sshsig.GitNamespace, fingerprint)
+	return 0
+}
+
+// recheckRecord builds the record of the article again and requires it to be
+// the bytes the signature was made over: a signature says who wrote a record,
+// and the rebuild says the record is still what the article and the code it
+// pins make.
+func recheckRecord(path string, signed []byte, url string, clones map[string]*gitrepo.Repo) int {
+	article := strings.TrimSuffix(path, record.Suffix)
+	if article == path {
+		fmt.Fprintf(os.Stderr, "srcproof: %s does not end in %s, so the article it records cannot be named\n", path, record.Suffix)
+		return 2
+	}
 	decided, err := checkArticle(article, clones)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
@@ -718,7 +811,7 @@ func recheckRecord(path string, signed []byte, named *clones) int {
 	rebuilt, err := record.Build(record.Request{
 		Article: article,
 		Source:  decided.Source,
-		URL:     doc.URL,
+		URL:     url,
 		Quotes:  decided.Quotes,
 	})
 	if err != nil {
