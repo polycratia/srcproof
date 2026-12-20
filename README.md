@@ -275,6 +275,32 @@ are sorted, the rebuild is the same bytes whenever the article and the code it
 pins are the same; anything else and the signature covers a record that is no
 longer true.
 
+## Requiring the pinned commits to be signed too
+
+A signature says who published a record. `--require-signed-commits` asks
+whether the code it pins was signed by that same key:
+
+```
+dist/srcproof verify docs/article.md.srcproof.jsonld \
+  --signers ~/.ssh/allowed_signers --principal hey@polycratia.com \
+  --require-signed-commits --repo polycratia/srcproof=.
+```
+
+Every commit the signed record names — the commit each `isBasedOn` quote was
+taken at and the commit each `citation` link pins — is read once out of a named
+clone with `git cat-file commit`. Its `gpgsig` header is taken off with the
+continuation lines that belong to it, the remaining headers and the message are
+put back together, and those bytes are the payload git signed. The signature
+out of the header then has to be an SSH signature made under the namespace
+`git` by the key that signed the record, compared by SHA256 fingerprint.
+
+An unsigned commit, a commit signed with PGP and a commit signed with another
+key are each an error naming the commit, never a pass. A commit that is in no
+clone named with `--repo` is undecided rather than refused: nothing was read,
+so nothing can be said about it. Without the flag the pinned commits are not
+inspected at all, which is what makes the question opt-in and the answer
+fail-closed.
+
 ## Fetching the keys an account signs with
 
 `verify` needs an `allowed_signers` file. `keys fetch` writes one from the keys
@@ -349,9 +375,12 @@ or holds it under another key type.
 `verify` exits 1 when the armor or the blob is not a signature, when the
 signature does not verify over the record, when it was made under another
 namespace or with another key type, when no `allowed_signers` line trusts the
-principal with that key, and when `--recheck` builds other bytes. It exits 2
-when the record or the signature cannot be read, when `--signers` or
-`--principal` is missing, and when a recheck could not be decided.
+principal with that key, when `--recheck` builds other bytes, and when
+`--require-signed-commits` finds a pinned commit that carries no signature, a
+PGP signature or a signature by another key. It exits 2 when the record or the
+signature cannot be read, when `--signers` or `--principal` is missing, when a
+recheck could not be decided, and when a pinned commit is in no clone that was
+named with `--repo`.
 
 `keys fetch` exits 1 when the account publishes no `ssh-ed25519` signing key,
 and 2 when no `-o` was given, when what was named is not a GitHub login, when
@@ -378,6 +407,10 @@ blobs by hand, so a namespace and a hash the package refuses can still be
 presented to it, and check both directions of the interop — a signature
 `ssh-keygen -Y sign` made verifies here, and `ssh-keygen -Y verify` accepts one
 made here — skipping when `ssh-keygen` is not installed. The tests for
+`internal/commitsig` split commit objects written by hand, and build real
+commits in a clone under `gpg.format=ssh` with a throwaway key generated in the
+test directory — one signed commit, one unsigned commit and one signed by a
+second key — skipping when git or `ssh-keygen` is unavailable. The tests for
 `internal/keys` answer from an `httptest` server instead of the network: two
 pages that the pagination has to follow, one of them carrying an RSA key that
 has to be skipped, and a 403 with the rate limit at zero that has to leave an
