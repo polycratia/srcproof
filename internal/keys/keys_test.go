@@ -119,6 +119,62 @@ func TestOnlyTheEd25519SigningKeysOfTheAccountBecomeLines(t *testing.T) {
 	}
 }
 
+func TestANextLinkOffTheHostFailsTheFetch(t *testing.T) {
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("the fetch left its host and asked for %q", r.URL.String())
+	}))
+	defer elsewhere.Close()
+	next := elsewhere.URL + "/users/" + user + "/ssh_signing_keys?per_page=100&page=2"
+	key := signing(t, "laptop")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Link", "<"+next+">; rel=\"next\"")
+		answer(w, []string{key})
+	}))
+	defer server.Close()
+
+	result, err := Fetch(Request{User: user, Base: server.URL, Client: server.Client()})
+	if !errors.Is(err, ErrNext) {
+		t.Fatalf("Fetch: %v, want ErrNext", err)
+	}
+	if !strings.Contains(err.Error(), next) {
+		t.Errorf("%q does not name the link it refused", err)
+	}
+	if len(result.Lines) != 0 {
+		t.Errorf("a refused fetch came to %q", result.Lines)
+	}
+}
+
+func TestARefusedNextLinkIsToldApartFromNoNextLink(t *testing.T) {
+	const current = "https://api.github.com/users/octocat/ssh_signing_keys?per_page=100"
+	const second = current + "&page=2"
+	cases := []struct {
+		name   string
+		header string
+		want   string
+		err    error
+	}{
+		{"no header", "", "", nil},
+		{"no next among the links", "<https://example.com/?page=1>; rel=\"prev\"", "", nil},
+		{"next on the same host", "<" + second + ">; rel=\"next\"", second, nil},
+		{"next after another link", "<" + current + ">; rel=\"first\", <" + second + ">; rel=\"next\"", second, nil},
+		{"next on another host", "<https://example.com/?page=2>; rel=\"next\"", "", ErrNext},
+		{"next on another port", "<https://api.github.com:8443/?page=2>; rel=\"next\"", "", ErrNext},
+		{"next under another scheme", "<http://api.github.com/?page=2>; rel=\"next\"", "", ErrNext},
+		{"next that is not a URL", "<https://api.github.com/%zz>; rel=\"next\"", "", ErrNext},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := nextOf(current, c.header)
+			if !errors.Is(err, c.err) {
+				t.Fatalf("nextOf: %v, want %v", err, c.err)
+			}
+			if got != c.want {
+				t.Errorf("nextOf = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
 func TestAnAnswerThatIsNot200IsAnErrorAndWritesNothing(t *testing.T) {
 	cases := map[string]func(w http.ResponseWriter){
 		"403": func(w http.ResponseWriter) {

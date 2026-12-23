@@ -46,6 +46,7 @@ var (
 	ErrUser   = errors.New("not a GitHub login")
 	ErrStatus = errors.New("the GitHub API did not answer 200")
 	ErrBody   = errors.New("the GitHub API answered something that is not a list of keys")
+	ErrNext   = errors.New("the GitHub API offered a next page that is not followed")
 )
 
 // Result is what one account's keys came to: the lines to write, how many keys
@@ -93,7 +94,9 @@ func CheckUser(user string) error {
 }
 
 // Fetch reads every page of an account's signing keys and renders the
-// ssh-ed25519 ones as allowed_signers lines, sorted and deduplicated.
+// ssh-ed25519 ones as allowed_signers lines, sorted and deduplicated. A next
+// page that is refused fails the fetch, so a list that was cut short is never
+// taken for a whole one.
 func Fetch(req Request) (Result, error) {
 	if err := CheckUser(req.User); err != nil {
 		return Result{}, err
@@ -130,7 +133,10 @@ func Fetch(req Request) (Result, error) {
 			written[line] = true
 			result.Lines = append(result.Lines, line)
 		}
-		next = nextOf(next, link)
+		next, err = nextOf(next, link)
+		if err != nil {
+			return Result{}, err
+		}
 	}
 	sort.Strings(result.Lines)
 	return result, nil
@@ -191,12 +197,13 @@ func lineOf(principal, key string) (string, bool) {
 	return principal + ` namespaces="` + sshsig.Namespace + `" ` + sshsig.KeyType + " " + fields[1], true
 }
 
-// nextOf reads the rel="next" link of a paginated answer. A link that leaves
-// the host the fetch started on is not followed.
-func nextOf(current, header string) string {
+// nextOf reads the rel="next" link of a paginated answer. An answer without
+// one is the last page and comes to an empty string. A link that leaves the
+// host the fetch started on, or that is not a URL, is refused with ErrNext.
+func nextOf(current, header string) (string, error) {
 	here, err := url.Parse(current)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	for _, part := range strings.Split(header, ",") {
 		fields := strings.Split(strings.TrimSpace(part), ";")
@@ -208,12 +215,15 @@ func nextOf(current, header string) string {
 			continue
 		}
 		link, err := here.Parse(strings.Trim(target, "<>"))
-		if err != nil || link.Scheme != here.Scheme || link.Host != here.Host {
-			return ""
+		if err != nil {
+			return "", fmt.Errorf("%w: %v", ErrNext, err)
 		}
-		return link.String()
+		if link.Scheme != here.Scheme || link.Host != here.Host {
+			return "", fmt.Errorf("%w: %q is not on %s://%s", ErrNext, link.String(), here.Scheme, here.Host)
+		}
+		return link.String(), nil
 	}
-	return ""
+	return "", nil
 }
 
 func names(parameters []string, rel string) bool {
