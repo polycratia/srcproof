@@ -97,6 +97,9 @@ func TestOnlyTheEd25519SigningKeysOfTheAccountBecomeLines(t *testing.T) {
 	if result.Listed != 4 || result.Skipped != 1 {
 		t.Errorf("listed %d and skipped %d, want 4 listed and 1 skipped", result.Listed, result.Skipped)
 	}
+	if result.Refused != "" {
+		t.Errorf("a fetch that followed every page records %q as refused", result.Refused)
+	}
 	for _, line := range result.Lines {
 		if strings.Contains(line, "ssh-rsa") {
 			t.Errorf("a key of another type became a line: %q", line)
@@ -139,6 +142,9 @@ func TestANextLinkOffTheHostFailsTheFetch(t *testing.T) {
 	if !strings.Contains(err.Error(), next) {
 		t.Errorf("%q does not name the link it refused", err)
 	}
+	if result.Refused != next {
+		t.Errorf("the result records %q as refused, want %q", result.Refused, next)
+	}
 	if len(result.Lines) != 0 {
 		t.Errorf("a refused fetch came to %q", result.Lines)
 	}
@@ -157,10 +163,10 @@ func TestARefusedNextLinkIsToldApartFromNoNextLink(t *testing.T) {
 		{"no next among the links", "<https://example.com/?page=1>; rel=\"prev\"", "", nil},
 		{"next on the same host", "<" + second + ">; rel=\"next\"", second, nil},
 		{"next after another link", "<" + current + ">; rel=\"first\", <" + second + ">; rel=\"next\"", second, nil},
-		{"next on another host", "<https://example.com/?page=2>; rel=\"next\"", "", ErrNext},
-		{"next on another port", "<https://api.github.com:8443/?page=2>; rel=\"next\"", "", ErrNext},
-		{"next under another scheme", "<http://api.github.com/?page=2>; rel=\"next\"", "", ErrNext},
-		{"next that is not a URL", "<https://api.github.com/%zz>; rel=\"next\"", "", ErrNext},
+		{"next on another host", "<https://example.com/?page=2>; rel=\"next\"", "https://example.com/?page=2", ErrNext},
+		{"next on another port", "<https://api.github.com:8443/?page=2>; rel=\"next\"", "https://api.github.com:8443/?page=2", ErrNext},
+		{"next under another scheme", "<http://api.github.com/?page=2>; rel=\"next\"", "http://api.github.com/?page=2", ErrNext},
+		{"next that is not a URL", "<https://api.github.com/%zz>; rel=\"next\"", "https://api.github.com/%zz", ErrNext},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

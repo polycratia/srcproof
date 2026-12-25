@@ -50,11 +50,13 @@ var (
 )
 
 // Result is what one account's keys came to: the lines to write, how many keys
-// were listed and how many were of another type.
+// were listed and how many were of another type. Refused is the next link a
+// fetch failed on with ErrNext, as the answer wrote it, and is empty otherwise.
 type Result struct {
 	Lines   []string
 	Listed  int
 	Skipped int
+	Refused string
 }
 
 // Request is one account to read.
@@ -96,7 +98,7 @@ func CheckUser(user string) error {
 // Fetch reads every page of an account's signing keys and renders the
 // ssh-ed25519 ones as allowed_signers lines, sorted and deduplicated. A next
 // page that is refused fails the fetch, so a list that was cut short is never
-// taken for a whole one.
+// taken for a whole one; the result then holds the refused link and no lines.
 func Fetch(req Request) (Result, error) {
 	if err := CheckUser(req.User); err != nil {
 		return Result{}, err
@@ -135,7 +137,7 @@ func Fetch(req Request) (Result, error) {
 		}
 		next, err = nextOf(next, link)
 		if err != nil {
-			return Result{}, err
+			return Result{Refused: next}, err
 		}
 	}
 	sort.Strings(result.Lines)
@@ -199,7 +201,8 @@ func lineOf(principal, key string) (string, bool) {
 
 // nextOf reads the rel="next" link of a paginated answer. An answer without
 // one is the last page and comes to an empty string. A link that leaves the
-// host the fetch started on, or that is not a URL, is refused with ErrNext.
+// host the fetch started on, or that is not a URL, is refused with ErrNext and
+// returned beside it as the header wrote it.
 func nextOf(current, header string) (string, error) {
 	here, err := url.Parse(current)
 	if err != nil {
@@ -214,12 +217,13 @@ func nextOf(current, header string) (string, error) {
 		if !strings.HasPrefix(target, "<") || !strings.HasSuffix(target, ">") || !names(fields[1:], "next") {
 			continue
 		}
-		link, err := here.Parse(strings.Trim(target, "<>"))
+		offered := strings.Trim(target, "<>")
+		link, err := here.Parse(offered)
 		if err != nil {
-			return "", fmt.Errorf("%w: %v", ErrNext, err)
+			return offered, fmt.Errorf("%w: %v", ErrNext, err)
 		}
 		if link.Scheme != here.Scheme || link.Host != here.Host {
-			return "", fmt.Errorf("%w: %q is not on %s://%s", ErrNext, link.String(), here.Scheme, here.Host)
+			return offered, fmt.Errorf("%w: %q is not on %s://%s", ErrNext, link.String(), here.Scheme, here.Host)
 		}
 		return link.String(), nil
 	}
