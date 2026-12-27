@@ -104,6 +104,8 @@ authenticates an ssh session and says nothing about what an account signs
 with. Only ssh-ed25519 keys become lines. An answer that is not 200, an
 exhausted rate limit included, is an error that names the status, and FILE is
 left as it was: the lines go through a temporary file beside it and a rename.
+A next page that is refused is an error too, and FILE is left as it was rather
+than replaced by a list that was cut short.
 
 --repo names a local clone of a repository and may be repeated. A pinned link
      into a named repository is looked up in that clone, with replace refs off.
@@ -849,6 +851,12 @@ func runKeys(args []string) int {
 	}
 	user := operands[0]
 	result, err := keys.Fetch(keys.Request{User: user})
+	// A refused next page means the list was cut short, and replacing the file
+	// with part of a list would silently drop keys it already trusts.
+	if result.Refused != "" {
+		fmt.Fprintf(os.Stderr, "srcproof: %v; the keys of %s were not all read, so %s was not written\n", err, user, *out)
+		return 2
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "srcproof: %v\n", err)
 		return 2
