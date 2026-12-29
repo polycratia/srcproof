@@ -16,6 +16,15 @@ what it pins, `sign` signs that record with a key an `ssh-agent` holds,
 `keys fetch` builds that file from the signing keys a GitHub account
 publishes.
 
+## Scope
+
+srcproof is for documentation and articles that quote code, from any source. It
+does not ask who or what wrote the text; it asks whether what the text says
+about the code holds at the commits it pins. The answer is one of three exit
+codes: 0 pass, 1 a claim failed or is stale, 2 cannot decide. What each command
+means by them is under [Exit codes](#exit-codes), and what is left out on
+purpose is under [Non-goals](#non-goals).
+
 ## Usage
 
 ```
@@ -233,6 +242,22 @@ one made elsewhere is worth nothing here. ed25519 is deterministic and nothing
 in the blob carries a timestamp or a nonce, so signing the same record twice
 writes the same bytes.
 
+## What a signature means
+
+A signature on a record is one statement and no more:
+
+> published by the holder of this key; code claims check against these commits
+
+The first half is what `verify` decides: the key signed these record bytes, and
+the `allowed_signers` file trusts the principal with that key. The second half
+is what the record names, commit by commit, and a reader does not have to take
+it on trust: `verify --recheck` makes the checks again.
+
+It never asserts who wrote the text. The holder of the key may have written the
+article, edited it, commissioned it or generated it, and the signature reads
+the same in every case. Nor does it say that the prose around the code is
+right, only that the quotes, links and names in it were checked.
+
 ## Verifying a record
 
 `verify` reads the signature beside a record and decides it offline:
@@ -353,9 +378,9 @@ Records of other articles are carried over as they are.
 
 | Code | Meaning |
 | --- | --- |
-| 0 | every link names a commit, every quote is the code it pins, and every code span names something there |
-| 1 | a link does not name a full commit, a quote is not that code, or a code span names nothing |
-| 2 | something could not be decided, or the command was used wrongly |
+| 0 | pass: every link names a commit, every quote is the code it pins, and every code span names something there |
+| 1 | a claim failed or is stale: a link does not name a full commit, a quote is not that code or no longer is, or a code span names nothing |
+| 2 | cannot decide: a commit, a clone or a file that is needed is missing, or the command was used wrongly |
 
 `pin` uses the same codes: 0 when every link resolved and every quote was
 recorded, whether or not it was asked to write, and 2 when a ref could not be
@@ -386,6 +411,42 @@ named with `--repo`.
 and 2 when no `-o` was given, when what was named is not a GitHub login, when
 the API answered anything but 200, and when the file could not be written. In
 every one of those the file it was told to write is left as it was.
+
+## Non-goals
+
+- **Identifiers outside Go.** Names in code spans are looked up in Go code and
+  nowhere else. A quoted block may be in any language, because it is compared
+  as bytes.
+- **SSH certificates.** A record is signed and verified with a plain
+  `ssh-ed25519` key, and a `cert-authority` line is skipped with a warning.
+- **Private key files.** Signing goes through `ssh-agent`; there is no option
+  that takes the path of a private key.
+- **Network access during verify.** `verify` reads the record, its signature,
+  the `allowed_signers` file and, when asked to, the article and local clones.
+  `keys fetch` is a separate command so that fetching keys is never part of
+  deciding a signature.
+
+## Prior art
+
+srcproof builds on ideas that other tools had first:
+
+- **docpin** pins line ranges by hash, so a document notices when the lines it
+  refers to are no longer the same.
+- **embedmd** embeds files into Markdown, so a listing comes from the code
+  instead of from a copy made by hand.
+- **up2code** checks the listings of a document against the code on GitHub.
+- **Docverity** checks that the symbols a document names exist.
+
+What srcproof adds:
+
+- **Commit pinning.** Every repository link has to name a full commit, and
+  quotes and names are both decided at the commits the article pins.
+- **Drift classes that separate moved from changed.** Code that only moved gets
+  a proposed new pin and is not a failure; code that changed is.
+- **A deterministic JSON-LD record** of what was checked, which anyone with the
+  article and the clones can rebuild to the same bytes.
+- **An SSHSIG signature** over that record, which `ssh-keygen` verifies without
+  srcproof installed.
 
 ## Development
 
